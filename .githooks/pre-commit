@@ -1,0 +1,111 @@
+#!/bin/sh
+# 公开仓库提交前守卫：
+# 1) 扫描暂存新增行中的 Tailscale/CGNAT（100.64/10）、RFC 1918 内网 IP 与非 noreply 个人邮箱（支持 COMMIT_PRIVACY_ACK）；
+# 2) 拦截暂存文本文件中的 UTF-8 BOM（EF BB BF）。
+# 新克隆先运行 git config core.hooksPath .githooks。
+exec node --input-type=module -e '
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+
+const OCTET = "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const IPV4 = new RegExp(`(?<![\\w.])${OCTET}\\.${OCTET}\\.${OCTET}\\.${OCTET}(?![\\w]|\\.\\d)`, "g");
+const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+const ALLOWED_EMAIL = /@users\.noreply\.github\.com$|^(?:no-?reply|do-?not-?reply|git)@|^cursoragent@cursor\.com$|@(?:[\w-]+\.)*(?:example\.(?:com|org|net)|example|invalid|test|localhost)$/i;
+const ip = (...octets) => octets.join(".");
+const RANGE_BASES = new Set([ip(10, 0, 0, 0), ip(100, 64, 0, 0), ip(172, 16, 0, 0), ip(192, 168, 0, 0)]);
+const fp = (v) => createHash("sha256").update(v).digest("hex").slice(0, 10);
+
+function addressKind(a, b) {
+  if (a === 100 && b >= 64 && b <= 127) return "Tailscale/CGNAT 地址";
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return "RFC 1918 地址";
+  return null;
+}
+
+const ackRaw = (process.env.COMMIT_PRIVACY_ACK || "").trim().toLowerCase();
+const ackAll = ackRaw === "all";
+const ackSet = new Set(ackRaw.split(",").map((s) => s.trim()).filter(Boolean));
+
+if (!ackAll) {
+  const diff = execFileSync(
+    "git",
+    ["-c", "core.quotePath=false", "diff", "--cached", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv"],
+    { encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024 }
+  );
+  let curFile = "";
+  let curLine = 0;
+  const hits = [];
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+++ b/")) { curFile = line.slice(6); continue; }
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(line);
+    if (hunk) { curLine = Number(hunk[1]) - 1; continue; }
+    if (!line.startsWith("+") || line.startsWith("+++")) continue;
+    curLine++;
+    const body = line.slice(1);
+    for (const m of body.matchAll(IPV4)) {
+      const kind = addressKind(Number(m[1]), Number(m[2]));
+      if (kind && !RANGE_BASES.has(m[0])) {
+        const hash = fp(m[0]);
+        if (!ackSet.has(hash)) hits.push(`${curFile}:${curLine} [${kind} ${m[0].split(".").slice(0, 2).join(".")}.*.* fp=${hash}]`);
+      }
+    }
+    if (body.includes("@")) {
+      for (const m of body.matchAll(EMAIL)) {
+        if (!ALLOWED_EMAIL.test(m[0])) {
+          const hash = fp(m[0]);
+          if (!ackSet.has(hash)) {
+            const at = m[0].lastIndexOf("@");
+            hits.push(`${curFile}:${curLine} [邮箱 ${m[0].slice(0, Math.min(2, at))}***${m[0].slice(at)} fp=${hash}]`);
+          }
+        }
+      }
+    }
+  }
+  if (hits.length > 0) {
+    console.error("公开仓库隐私扫描拒绝提交（如需人工确认放行，设置 COMMIT_PRIVACY_ACK=<fp>）：\n" + hits.slice(0, 15).join("\n"));
+    process.exit(1);
+  }
+}
+
+const rawDiff = execFileSync(
+  "git",
+  ["diff", "--cached", "--no-renames", "--raw", "--no-abbrev", "-z", "--"],
+  { encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024 }
+);
+const parts = rawDiff.split("\0");
+const acmr = [];
+for (let i = 0; i + 1 < parts.length; i += 2) {
+  const meta = parts[i];
+  const filePath = parts[i + 1];
+  if (!meta || !filePath) continue;
+  const cols = meta.replace(/^:/, "").split(" ");
+  if (/^[ACMR]/.test(cols[4] || "") && cols[1] !== "160000") {
+    acmr.push({ path: filePath, oid: cols[3] || "" });
+  }
+}
+const bomRe = /\.(?:ps1|psm1|psd1|cs|py|json|md|yml|yaml|mjs|cjs)$/i;
+const bomCandidates = acmr.filter((item) => bomRe.test(item.path));
+if (bomCandidates.length > 0) {
+  const batchBuf = execFileSync("git", ["cat-file", "--batch"], {
+    input: bomCandidates.map((item) => item.oid).join("\n") + "\n",
+    windowsHide: true,
+    maxBuffer: 128 * 1024 * 1024,
+  });
+  let offset = 0;
+  const bad = [];
+  for (const item of bomCandidates) {
+    const nl = batchBuf.indexOf(0x0a, offset);
+    if (nl < 0) { console.error("UTF-8 BOM check failed: unexpected EOF"); process.exit(1); }
+    const header = batchBuf.subarray(offset, nl).toString("ascii");
+    const size = Number(header.slice(header.lastIndexOf(" ") + 1));
+    const start = nl + 1;
+    if (size >= 3 && batchBuf[start] === 0xef && batchBuf[start + 1] === 0xbb && batchBuf[start + 2] === 0xbf) {
+      bad.push(item.path);
+    }
+    offset = start + size + 1;
+  }
+  if (bad.length > 0) {
+    console.error("UTF-8 BOM rejected in staged file(s): " + bad.join(", "));
+    process.exit(1);
+  }
+}
+'
